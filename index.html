@@ -62,6 +62,9 @@
 			<label>Volume:
 				<input type="range" id="volume" min="0" max="1" step="0.01" value="1">
 			</label>
+			<label>Atraso do áudio: <span id="audioDelayVal">0</span> ms
+				<input type="range" id="audioDelay" min="0" max="300" step="5" value="0">
+			</label>
 		</div>
 
 		<div class="tab-panel" data-panel="translate">
@@ -162,7 +165,6 @@
 	</div>
 
 	<video id="video" autoplay playsinline muted style="display:none;"></video>
-	<audio id="audio" autoplay controls style="display:none;"></audio>
 	<div id="container">
 		<canvas id="canvas" width="2562" height="1440"></canvas>
 		<div id="translationOverlay"></div>
@@ -171,7 +173,7 @@
 	<div id="translateIndicator" style="display:none;">Traduzindo…</div>
 	<div id="fps">FPS: 0</div>
 
-	<script src="app.js?v=5"></script>
+	<script src="app.js?v=6"></script>
 	<script src="debug.js?v=5"></script>
 	<script src="translate.js"></script>
 

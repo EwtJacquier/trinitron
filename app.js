@@ -13,8 +13,9 @@ const sidebarToggle = document.getElementById('sidebarToggle');
 const fullscreenBtn = document.getElementById('fullscreenBtn');
 const fpsDiv = document.getElementById('fps');
 const volumeSlider = document.getElementById('volume');
+const audioDelaySlider = document.getElementById('audioDelay');
+const audioDelayVal = document.getElementById('audioDelayVal');
 const video = document.getElementById('video');
-const audio = document.getElementById('audio');
 const canvas = document.getElementById('canvas');
 
 // ── UI inactivity ────────────────────────────────────────────────────────────
@@ -64,7 +65,7 @@ let program;
 let positionBuffer;
 let texCoordBuffer;
 let texture;
-let videoAspect;
+let timeLocation = null; // u_time do filtro atual (null nos filtros sem grao)
 
 // Object to store loaded shaders
 const filters = {};
@@ -114,28 +115,37 @@ function createShader(gl, type, source) {
 	const shader = gl.createShader(type);
 	gl.shaderSource(shader, source);
 	gl.compileShader(shader);
-	if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
-		console.error('Shader compile failed:', gl.getShaderInfoLog(shader));
-		gl.deleteShader(shader);
-		return null;
-	}
 	return shader;
 }
 
+// Nao consulta o status aqui: a consulta trava a thread ate o driver terminar de compilar.
+// Quem confere e checkProgram, no primeiro uso do filtro.
 function createProgram(gl, vsSource, fsSource) {
-	fsSource = fsSource || filters[filter.value];
-	const vertexShader = createShader(gl, gl.VERTEX_SHADER, vsSource);
-	const fragmentShader = createShader(gl, gl.FRAGMENT_SHADER, fsSource);
 	const program = gl.createProgram();
-	gl.attachShader(program, vertexShader);
-	gl.attachShader(program, fragmentShader);
+	gl.attachShader(program, createShader(gl, gl.VERTEX_SHADER, vsSource));
+	gl.attachShader(program, createShader(gl, gl.FRAGMENT_SHADER, fsSource));
 	gl.linkProgram(program);
-	if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
-		console.error('Program link failed:', gl.getProgramInfoLog(program));
-		gl.deleteProgram(program);
-		return null;
-	}
 	return program;
+}
+
+function checkProgram(prog) {
+	if (gl.getProgramParameter(prog, gl.LINK_STATUS)) return;
+	console.error('Program link failed:', gl.getProgramInfoLog(prog));
+	for (const shader of gl.getAttachedShaders(prog)) {
+		if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+			console.error('Shader compile failed:', gl.getShaderInfoLog(shader));
+		}
+	}
+}
+
+// Fonte do fragment shader -> programa. Compilar todos de uma vez no inicio evita a travada
+// de centenas de ms na primeira troca para cada filtro.
+const programs = new Map();
+function precompilePrograms() {
+	gl.getExtension('KHR_parallel_shader_compile');
+	for (const source of new Set(Object.values(filters))) {
+		programs.set(source, createProgram(gl, vsSource, source));
+	}
 }
 
 function bindQuad(prog) {
@@ -151,13 +161,15 @@ function bindQuad(prog) {
 	gl.vertexAttribPointer(texCoordLocation, 2, gl.FLOAT, false, 0, 0);
 }
 
+// Ativa o programa (ja compilado) do filtro selecionado e reenvia os uniforms
 function recompileProgram() {
 	if (!gl) return;
-	if (program) gl.deleteProgram(program);
 
-	program = createProgram(gl, vsSource, null);
+	program = programs.get(filters[filter.value]);
+	checkProgram(program);
 	gl.useProgram(program);
 	bindQuad(program);
+	timeLocation = gl.getUniformLocation(program, "u_time");
 
 	// Full-res usa o tamanho real do video (720p do console chega como 1280x720, nao 1920x1080)
 	const fullRes = isFullRes(filter.value);
@@ -194,6 +206,33 @@ async function listDevices() {
 			micSelect.appendChild(option);
 		}
 	});
+}
+
+// ── Audio ────────────────────────────────────────────────────────────────────
+// Web Audio em vez de <audio>: o elemento guarda ~40 ms a mais de buffer, e esse atraso pode
+// variar durante o uso. O Chrome nao sincroniza audio e video de captura local, entao o ajuste
+// fino e manual, pelo slider de atraso.
+let audioCtx;
+let micNode;
+let audioDelayNode;
+let audioGainNode;
+
+function connectAudio(stream) {
+	if (micNode) micNode.disconnect();
+	micNode = undefined;
+	if (!stream) return;
+
+	if (!audioCtx) {
+		audioCtx = new AudioContext({ latencyHint: 'interactive' });
+		audioDelayNode = audioCtx.createDelay(1);
+		audioGainNode = audioCtx.createGain();
+		audioDelayNode.delayTime.value = audioDelaySlider.value / 1000;
+		audioGainNode.gain.value = parseFloat(volumeSlider.value);
+		audioDelayNode.connect(audioGainNode).connect(audioCtx.destination);
+	}
+	micNode = audioCtx.createMediaStreamSource(stream);
+	micNode.connect(audioDelayNode);
+	audioCtx.resume();
 }
 
 async function startStream() {
@@ -235,7 +274,7 @@ async function startStream() {
 		}
 
 		video.srcObject = videoStream;
-		if (audioStream) audio.srcObject = audioStream;
+		connectAudio(audioStream);
 
 		video.onloadedmetadata = () => {
 			video.play();
@@ -255,11 +294,24 @@ async function startStream() {
 }
 
 function initWebGL() {
-	gl = canvas.getContext('webgl');
+	if (gl) {
+		recompileProgram(); // novo stream no mesmo contexto: so atualiza o tamanho do video
+		return;
+	}
+
+	// Um quad de tela cheia nao tem borda pra suavizar nem usa profundidade: sem MSAA 4x e sem depth
+	gl = canvas.getContext('webgl', {
+		alpha: false,
+		antialias: false,
+		depth: false,
+		powerPreference: 'high-performance'
+	});
 	if (!gl) {
 		alert('WebGL not supported');
 		return;
 	}
+
+	precompilePrograms();
 
 	positionBuffer = gl.createBuffer();
 	gl.bindBuffer(gl.ARRAY_BUFFER, positionBuffer);
@@ -283,8 +335,6 @@ function initWebGL() {
 	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
 	gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-
-	videoAspect = video.videoWidth / video.videoHeight;
 
 	window.addEventListener('resize', () => {
 		updatePositionsForAspectRatio();
@@ -322,28 +372,69 @@ function updatePositionsForAspectRatio() {
 	gl.bufferData(gl.ARRAY_BUFFER, positions, gl.STATIC_DRAW);
 }
 
-function startRenderLoop() {
-	const offCanvas = document.createElement('canvas');
-	offCanvas.width = 854;
-	offCanvas.height = 480;
-	const ctx = offCanvas.getContext('2d');
+const offCanvas = document.createElement('canvas');
+offCanvas.width = 854;
+offCanvas.height = 480;
+const offCtx = offCanvas.getContext('2d');
+offCtx.imageSmoothingEnabled = false;
 
-	ctx.imageSmoothingEnabled = false;
-
-	if ( isFullRes(filter.value) ) {
+function resizeCanvasForFilter() {
+	if (isFullRes(filter.value)) {
 		canvas.width = 1920;
 		canvas.height = 1080;
 	} else {
 		canvas.width = 2562;
 		canvas.height = 1440;
 	}
+}
+
+function drawFrame() {
+	if (!gl || video.readyState < 2) return; // HAVE_CURRENT_DATA
+
+	gl.viewport(0, 0, canvas.width, canvas.height);
+	gl.bindTexture(gl.TEXTURE_2D, texture);
+
+	let source = video;
+	if (!isFullRes(filter.value)) {
+		offCtx.drawImage(
+			video,                                      // vídeo fonte
+			0, 0, video.videoWidth, video.videoHeight,  // área completa do vídeo (1080p ou 720p)
+			0, 0, 854, 480                              // área do canvas a desenhar (com escala)
+		);
+		source = offCanvas;
+	}
+	gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, source);
+
+	// Sorteado, nao o relogio: a 60 fps o shader somaria o mesmo deslocamento a cada frame,
+	// e o grao deslizaria na diagonal em vez de cintilar
+	if (timeLocation) gl.uniform1f(timeLocation, Math.random() * 64);
+
+	gl.clearColor(0, 0, 0, 1);
+	gl.clear(gl.COLOR_BUFFER_BIT);
+	gl.drawArrays(gl.TRIANGLES, 0, 6);
+}
+
+let renderLoopStarted = false;
+
+function startRenderLoop() {
+	resizeCanvasForFilter();
+	if (renderLoopStarted) return; // o callback segue o <video>, mesmo se o stream trocar
+	renderLoopStarted = true;
 
 	let frameCount = 0;
 	let lastFpsTime = 0;
 
-	function render(now) {
+	// Um desenho por frame de video. Com requestAnimationFrame, um monitor de 120 Hz reenviava
+	// cada frame de 60 fps duas vezes, e o FPS mostrado era o do monitor, nao o do video.
+	function onVideoFrame(now) {
+		video.requestVideoFrameCallback(onVideoFrame);
+		drawFrame();
+
 		frameCount++;
-		if (lastFpsTime > 0 && now - lastFpsTime >= 1000) {
+		if (lastFpsTime === 0) {
+			lastFpsTime = now;
+			frameCount = 0;
+		} else if (now - lastFpsTime >= 1000) {
 			const fps = Math.round(frameCount * 1000 / (now - lastFpsTime));
 			fpsDiv.textContent = `FPS: ${fps}`;
 			if (!fpsReceived) {
@@ -352,54 +443,10 @@ function startRenderLoop() {
 			}
 			frameCount = 0;
 			lastFpsTime = now;
-		} else if (lastFpsTime === 0) {
-			lastFpsTime = now;
 		}
-		if (video.readyState >= 2) { // HAVE_CURRENT_DATA
-			gl.viewport(0, 0, canvas.width, canvas.height);
-
-			gl.bindTexture(gl.TEXTURE_2D, texture);
-
-			const videoWidth = video.videoWidth;
-			const videoHeight = video.videoHeight;
-
-			if ( isFullRes(filter.value) ) {
-				gl.texImage2D(
-					gl.TEXTURE_2D,
-					0,
-					gl.RGBA,
-					gl.RGBA,
-					gl.UNSIGNED_BYTE,
-					video
-				);
-			} else {
-				ctx.drawImage(
-					video,                          // vídeo fonte
-					0, 0, videoWidth, videoHeight,  // área completa do vídeo (1080p ou 720p)
-					0, 0, 854, 480                  // área do canvas a desenhar (com escala)
-				);
-
-				gl.texImage2D(
-					gl.TEXTURE_2D,
-					0,
-					gl.RGBA,
-					gl.RGBA,
-					gl.UNSIGNED_BYTE,
-					offCanvas
-				);
-			}
-
-
-			gl.clearColor(0, 0, 0, 1);
-			gl.clear(gl.COLOR_BUFFER_BIT);
-
-			gl.drawArrays(gl.TRIANGLES, 0, 6);
-		}
-
-		requestAnimationFrame(render);
 	}
 
-	requestAnimationFrame(render);
+	video.requestVideoFrameCallback(onVideoFrame);
 }
 
 sourceSelect.addEventListener('change', () => {
@@ -408,8 +455,13 @@ sourceSelect.addEventListener('change', () => {
 	micRow.style.display = isScreen ? 'none' : 'block';
 });
 
-startBtn.onclick = () => {
-	startStream();
+startBtn.onclick = async () => {
+	startBtn.disabled = true; // clique duplo abriria a captura duas vezes
+	try {
+		await startStream();
+	} finally {
+		startBtn.disabled = false;
+	}
 };
 
 sidebarToggle.addEventListener('click', () => {
@@ -419,14 +471,9 @@ sidebarToggle.addEventListener('click', () => {
 filter.addEventListener('change', () => {
 	['original', 'revive', 'reviveaa', 'downscale', 'crt', 'crtgrainy', 'blurrycrt', 'blurrygrainycrt', 'sharpen', 'grainy'].forEach(c => container.classList.remove(c));
 	container.classList.add(filter.value);
-	if (isFullRes(filter.value)) {
-		canvas.width = 1920;
-		canvas.height = 1080;
-	} else {
-		canvas.width = 2562;
-		canvas.height = 1440;
-	}
+	resizeCanvasForFilter();
 	recompileProgram();
+	drawFrame(); // redimensionar limpa o canvas; com a imagem parada nao viria outro frame
 });
 
 aspect.addEventListener('change', () => {
@@ -434,8 +481,18 @@ aspect.addEventListener('change', () => {
 	container.classList.add(aspect.value);
 });
 
+// Rampa curta nos dois: mudar o valor de uma vez gera estalo
 volumeSlider.addEventListener('input', () => {
-	audio.volume = parseFloat(volumeSlider.value);
+	if (audioGainNode) audioGainNode.gain.setTargetAtTime(parseFloat(volumeSlider.value), audioCtx.currentTime, 0.015);
+});
+
+const AUDIO_DELAY_KEY = 'trinitron.audioDelay';
+audioDelaySlider.value = localStorage.getItem(AUDIO_DELAY_KEY) || '0';
+audioDelayVal.textContent = audioDelaySlider.value;
+audioDelaySlider.addEventListener('input', () => {
+	audioDelayVal.textContent = audioDelaySlider.value;
+	localStorage.setItem(AUDIO_DELAY_KEY, audioDelaySlider.value);
+	if (audioDelayNode) audioDelayNode.delayTime.setTargetAtTime(audioDelaySlider.value / 1000, audioCtx.currentTime, 0.05);
 });
 
 // Initialize: Load shaders first, then request permissions
